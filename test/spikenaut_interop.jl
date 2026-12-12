@@ -8,7 +8,7 @@ using Test
 @testset "Spikenaut interop examples" begin
     @testset "Neuron-major image and NeuroPulse readout boundary" begin
         # Each group of three Q8.8 words belongs to one neuron; the first
-        # and last neurons fire. Non-symmetric rows catch incorrect layout.
+        # and last neurons fire. One-hot checks below pin their row identity.
         words = zeros(Int16, 48)
         words[1:3] .= (256, -128, 64)
         words[46:48] .= (-64, 512, 32)
@@ -20,11 +20,34 @@ using Test
         # Small multiples of 1/256 sum exactly in Float64 here.
         @test scores == [0.75, 1.5, 0.375] # comfort, temp, power
 
+        # Separate one-hot masks catch a swap that the combined score misses.
+        for (neuron, expected) in ((1, [1.0, -0.5, 0.25]), (16, [-0.25, 2.0, 0.125]))
+            one_hot = falses(16)
+            one_hot[neuron] = true
+            @test transpose(weights) * Float64.(one_hot) == expected
+        end
+
+        # Generic K×N exports group all 16 neurons for each output channel.
+        channel_major = zeros(Int16, 48)
+        channel_major[[1, 16, 17, 32, 33, 48]] .= (256, -64, -128, 512, 64, 32)
+        neuron_major =
+            [channel_major[channel*16+neuron+1] for neuron = 0:15 for channel = 0:2]
+        @test neuron_major == words
+        @test channel_major != words
+
         for readout in (Float32.(mask), Float32.(scores))
-            router = RegionRouter(n_regions = 2, n_out = length(readout))
+            # Isolate density scoring so the expected update is unambiguous.
+            router = RegionRouter(
+                n_regions = 2,
+                n_out = length(readout),
+                config = RoutingConfig(1.0f0, 0.0f0, 0.0f0, 0.1f0, 0.0f0, 1.0f-8),
+                inhibition_matrix = zeros(Float32, 2, 2),
+            )
             regions = [ActivityRegion(0.0f0, readout), ActivityRegion(1.0f0, readout)]
             @test update_routing!(router, regions) === nothing
             @test sum(router.routing_weights) ≈ 1.0f0
+            @test router.routing_weights ≈ Float32[1/(1+exp(1)), exp(1)/(1+exp(1))]
+            @test router.tick_count == 1
 
             wrong_width = [ActivityRegion(0.0f0, readout[1:(end-1)]), regions[2]]
             @test_throws ArgumentError update_routing!(router, wrong_width)
@@ -45,6 +68,9 @@ using Test
         @test trunc.(Int, 256 .* grid_values) == [-32768, -1, 0, 0, 0, 1, 32767]
         uart_words = trunc.(Int, 256 .* clamp.([-128.0f0, 128.0f0], -127.99f0, 127.99f0))
         @test uart_words == [-32765, 32765]
+        # Presence must survive encoding; a merely nonzero sub-step does not.
+        event_markers = [0.0f0, 0.001f0, 1.0f0 / 256]
+        @test trunc.(Int, 256 .* event_markers) == [0, 0, 1]
     end
 
     @test read(joinpath(@__DIR__, "..", "docs", "interop.md")) ==
