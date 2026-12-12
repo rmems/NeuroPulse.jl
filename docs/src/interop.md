@@ -326,9 +326,12 @@ them and their declared origin and cadence. SiliconBridge's live JSONL
 `tick` is a separate poll counter: it starts at `1`, and failed polls or
 exchanges do not advance the successful-delivery rotation.
 
-For an event-presence encoding, mark only mapped addressed lanes nonzero
-and leave empty frames zero. If an event's amplitude matters, carry it separately into
-an appropriate software consumer; the UART decoder preserves only
+For an event-presence encoding, mark only mapped addressed lanes with a
+finite value that remains nonzero after UART Q8.8 encoding, for example
+`1/256` (wire word `1`), and leave empty frames zero. A merely nonzero
+value such as `0.001` truncates to zero and loses the event. If an event's
+amplitude matters, carry it separately into an appropriate software
+consumer; the UART decoder preserves only
 presence. Reject a frame addressing multiple distinct lanes on that UART
 path rather than silently dropping lanes or moving them to later ticks.
 `LiveTelemetryEncoder` independently **produces** spikes at a 1 ms default
@@ -347,9 +350,21 @@ model step; the AER bundle configures routes and does not ingest events.
   127.99609375]` and rejects non-finite values. In-range values are
   truncated toward zero at step `1/256`. The legacy UART clamp is a
   different encoding; the three `f64` score values are not Q8.8 weights.
+  The generic checked exporter stores readout weights as **K×N
+  channel-major** (3×16 here), unlike `score_readout`'s **N×K neuron-major**
+  image (16×3). Repack explicitly: with zero-based indices, decoded
+  `neuron_major[neuron * 3 + channel] = channel_major[channel * 16 + neuron]`.
+  Do not pass the generic file directly to the scorer: both layouts have
+  48 words, so length validation alone cannot detect the mismatch.
 - Spikenaut → NeuroPulse: the `Output[16]` per-neuron spike vector for the
-  tick (counts, cast to `Float32`) is a valid `ActivityRegion.output` with
-  `n_out = 16`, matching the `RegionRouter` default. The 3-wide
+  model step is a Boolean spike-presence mask: `false`/`true` casts to
+  `0.0f0`/`1.0f0` for `ActivityRegion.output` with `n_out = 16`, matching
+  the `RegionRouter` default. Pass the original Boolean mask to
+  `score_readout`; if reconstructing it from this numeric readout, require
+  every element to be exactly `0` or `1` and map `1` to `true`. Counts
+  aggregated over multiple model steps (for example `2`) are a different
+  readout and must not be silently coerced to this per-step scoring mask.
+  The 3-wide
   `spikenaut-output-row-v1` **score row** is a separate downstream
   reduction — `f64`, consumed by `replay_output_row` / `decide`; a caller
   that wants it as a readout uses `n_out = 3` and downcasts to `Float32`.
@@ -375,7 +390,7 @@ their sum can move them off the grid or divide by zero.
 | `Vector{Float32}` stimulus frame | `[f32; 16]` → signed-Q8.8 encode per lane |
 | `Float32` rate | `f32` in `[0, 1]` (reject non-finite or out-of-range normalized rates) |
 | `(axon, tick)` host event | `u8`/`usize` axon `0..=4` under the current live map + `u64` host frame index (before stimulus packing) |
-| `Vector{Float32}` readout | `Vec<f32>` of width `n_out`; `Output[16]` spike values may be cast to `[f32; 16]`, while `score_readout` takes `[bool; 16]` (as a slice) and yields `[f64; 3]` |
+| `Vector{Float32}` readout | `Vec<f32>` of width `n_out`; `Output[16]` spike values may be cast to `[f32; 16]`, while `score_readout(neuron_major: &[f64], spikes: &[bool])` requires 48 neuron-major weights and 16 Boolean spike values and returns `Result<[f64; 3], DecisionError>` |
 | `Vector{Float32}` routing weights | `Vec<f32>` length `n_regions`, sum ~1 |
 
 FFI work now has its named consumer (Spikenaut-SNN), satisfying the
